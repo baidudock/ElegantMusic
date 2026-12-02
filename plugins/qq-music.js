@@ -395,12 +395,16 @@ function toArtistItem(item) {
     if (!item || !item.mid) {
         return null;
     }
+    const avatar = toHttps(item.pic || '');
     return {
         id: String(item.mid),
         platform: PLATFORM,
+        // 歌手卡片读的是 name / avatar，老字段 title / artwork 也一并给上
+        name: item.name || '',
+        avatar,
         title: item.name || '',
         artist: item.singer || item.name || '',
-        artwork: toHttps(item.pic || ''),
+        artwork: avatar,
     };
 }
 

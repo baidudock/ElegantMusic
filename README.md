@@ -1,37 +1,60 @@
 # ElegantMusic（清雅音乐）
 
-MusicFree 桌面版（0.0.8 便携版）插件的开发仓库。仓库是**插件的唯一真源**：
-所有改动先落在 `plugins/`，测试通过后再分发到各台 MusicFree 实例。
+MusicFree 桌面版插件的开发仓库。本仓库 `plugins/` 是**插件的唯一真源**：
+所有改动先落在这里，测试通过后再经 `tools/sync-plugins.js` 单向分发到下游目标。
+
+> **2026-12-03 目录统一**：原 MusicFreeDesktop 仓库的 `deploy/plugins/` 已降级为
+> 本仓库的下游入库副本（Dockerfile / CI 仍从那里取插件），不再是第二个真源。
+> 禁止直接改 `deploy/plugins/`，否则下次分发会被本仓库的文件覆盖。
+> 本次已将主项目截至 2026-12-02 的 11 个插件全量回填到本仓库，两处字节一致。
 
 ## 目录结构
 
 ```
-plugins/          插件真身（自研 7 个 + third-party/ 1 个）
-scripts/          调试与测试脚本（126 个），全部指向 ../plugins，不再引用已部署副本
+plugins/          插件真身（自研 10 个 + third-party/ 1 个，共 11 个）
+scripts/          调试与测试脚本（198 个），全部指向 ../plugins
 tools/            sync-plugins.js 分发脚本
 playlists/        歌单存档：从应用导出的歌单 JSON 快照
 docs/             文档
 ```
 
-`plugins/third-party/` 存放第三方插件，分发时会被拍平到插件目录根部——
-应用的插件扫描是扁平的（`readdir` + `.js` 后缀，不递归子目录）。
+`plugins/third-party/` 存放第三方插件（当前为 PlaylistOut），分发时会被拍平到
+目标目录根部——应用的插件扫描是扁平的（`readdir` + `.js` 后缀，不递归子目录）。
+
+## 插件清单（2026-12-03）
+
+| 插件 | 版本 | 来源 |
+|---|---|---|
+| `bilibili-music.js` | 1.2.0 | 自研 |
+| `bilibili-mv.js` | 1.3.0 | 自研 |
+| `free-music.js` | 1.0.0 | 自研 |
+| `full-track.js` | 1.11.0 | 自研 |
+| `hot-sheets.js` | 1.3.0 | 自研 |
+| `kugou-music.js` | 1.5.0 | 自研 |
+| `kuwo-music.js` | 1.0.0 | 自研（2026-12-01 新增） |
+| `lyric-source.js` | 1.3.0 | 自研 |
+| `music-chart.js` | 1.7.0 | 自研 |
+| `qq-music.js` | 1.2.0 | 自研 |
+| `JlrC9ftRUeRZrd3TfiRkq.js` | 2.2.0 | `third-party/`，PlaylistOut |
 
 ## 工作流
 
 ```bash
-# 1. 改 plugins/ 下的插件
+# 1. 只改本仓库 plugins/ 下的插件（不要改 deploy/plugins）
 
 # 2. 跑测试（脚本已指向仓库内的 plugins/）
 node scripts/test-netease-fallback.js
 node scripts/test-lyric-source.js
 
-# 3. 看分发差异
+# 3. 看分发差异（有差异时退出码 1，可用于 CI 卡口）
 node tools/sync-plugins.js --check
 
-# 4. 分发到各个实例
+# 4. 单向分发到下游目标
 node tools/sync-plugins.js
 
-# 5. 重启 MusicFree（便携版无插件热重载，必须重启）
+# 5. 在 MusicFreeDesktop 仓库提交 deploy/plugins 的变更
+
+# 6. 重启 MusicFree（打包版无插件热重载，必须重启）
 ```
 
 应用内调试用 CDP：
@@ -40,14 +63,20 @@ node tools/sync-plugins.js
 node scripts/cdp.js scripts/_ui_full.js      # 在渲染进程里执行一段 JS
 ```
 
-## 各实例的位置
+## 分发目标与实例位置
 
-| 实例 | 插件目录 |
-|---|---|
-| 便携版 | `D:\work\OneDrive\Desktop\MusicFree-0.0.8-win32-x64-portable\MusicFree-0.0.8-win32-x64-portable\portable\userData\musicfree-plugins` |
-| 开发版（源码 `D:\work\MusicFreeDesktop`） | `C:\Users\Lenovo\AppData\Roaming\MusicFree\musicfree-plugins` |
+| 目标（脚本中的 name） | 路径 | 说明 |
+|---|---|---|
+| 入库副本 | `D:\work\projects\MusicFreeDesktop\deploy\plugins` | Dockerfile 与 CI 依赖；**下游，不可直接改** |
+| 开发版实例 | `C:\Users\Lenovo\AppData\Roaming\MusicFree\musicfree-plugins` | 应用实际读取的插件目录 |
 
-两套 userData 互不相通，改一处不会影响另一处，所以分发要两个都发。
+原 `D:\work\OneDrive\Desktop\MusicFree-0.0.8-win32-x64-portable\...` 便携版路径
+已不存在。**当前便携版**（`D:\work\projects\MusicFreeDesktop\release\portable\
+portable\userData\musicfree-plugins`）的插件由应用内安装机制管理，文件名是随机哈希
+且内容已是最新；按原名分发会制造重复插件，故不列入脚本目标。更新便携版走应用内
+安装或 `npm run deploy:portable`。
+
+`%APPDATA%` 与便携版是两套互不相通的 userData，改一处不会影响另一处。
 
 ## 个人数据在哪（不入库）
 
@@ -70,8 +99,8 @@ node scripts/cdp.js scripts/_ui_full.js      # 在渲染进程里执行一段 JS
 ## 我的歌单导出（改源码加的功能）
 
 便携版 0.0.8 原版只能在「设置 → 备份」里把歌单导成一份备份 JSON，
-没有「导出某个歌单」这种面向用户的入口。这个功能是直接改
-`D:\work\MusicFreeDesktop` 源码加的，插件沙箱读不到应用的 IndexedDB，做不了。
+没有「导出某个歌单」这种面向用户的入口。这个功能是直接改 MusicFreeDesktop
+源码（`D:\work\projects\MusicFreeDesktop`）加的，插件沙箱读不到应用的 IndexedDB，做不了。
 
 两个入口：
 
@@ -109,7 +138,7 @@ node scripts/cdp.js scripts/_ui_full.js      # 在渲染进程里执行一段 JS
 改动只存在于源码树里，要生效必须重新打包并替换便携版两处：
 
 ```bash
-cd D:/work/MusicFreeDesktop && npm run package
+cd D:/work/projects/MusicFreeDesktop && npm run package
 ```
 
 - `resources/app/.webpack/` —— main + renderer bundle
@@ -140,7 +169,7 @@ cd D:/work/MusicFreeDesktop && npm run package
 3. 提交并推送
 
 ```bash
-cp "<导出路径>/MusicFree-我的歌单-2026-11-04.json" "D:/work/ElegantMusic（清雅音乐）/playlists/"
+cp "<导出路径>/MusicFree-我的歌单-2026-11-04.json" "D:/work/projects/ElegantMusic（清雅音乐）/playlists/"
 git add playlists && git commit -m "歌单存档：2026-11-04 快照" && git push
 ```
 

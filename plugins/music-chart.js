@@ -45,6 +45,93 @@ const SEARCH_TYPE = {
 
 const OFFICIAL_CHART_IDS = ['19723756', '3779629', '2884035', '3778678'];
 
+/**
+ * 歌单分类，分组与分类名取自 music.163.com/discover/playlist 的官方分类栏，
+ * 全部为实测有效、且各自返回独立结果的分类名。
+ *
+ * 这块能力原先在另一个插件（网易热门）里，与本插件查的是同一份网易云数据，
+ * 合并过来之后搜索页只留一个网易云来源。
+ */
+const SHEET_PAGE_SIZE = 50;
+
+const TAG_GROUPS = [
+    {
+        title: '语种',
+        data: ['华语', '欧美', '日韩', '日语', '韩语', '粤语'],
+    },
+    {
+        title: '风格',
+        data: [
+            '流行', '摇滚', '民谣', '电子', '轻音乐', '古典', '乡村',
+            '说唱', '爵士', '金属', '朋克', '拉丁',
+        ],
+    },
+    {
+        title: '场景',
+        data: [
+            '夜晚', '学习', '工作', '午休', '下午茶', '地铁',
+            '驾车', '散步', '旅行', '酒吧', '运动',
+        ],
+    },
+    {
+        title: '情感',
+        data: ['伤感', '快乐', '孤独', '思念', '治愈', '安静'],
+    },
+    {
+        title: '主题',
+        data: ['经典', '影视原声', '游戏', 'ACG', '儿童'],
+    },
+];
+
+// 网易云没有「日韩」这个分类，接口只认单个官方分类名，
+// 多值（如 cat=日语,韩语）会被当成无效分类返回无关结果，
+// 因此这里合并「日语」「韩语」两个官方分类自行实现
+const COMPOSITE_TAGS = {
+    日韩: ['日语', '韩语'],
+};
+
+const PINNED_TAGS = ['华语', '流行', '摇滚', '民谣', '电子'];
+
+/**
+ * 酷狗兜底通道。
+ *
+ * 网易云检索是**按 IP 分级风控**的：境内 IP 一路通，境外 IP（网页版服务端在
+ * 新加坡）经常四个引擎全被挡成 code=-462，歌单 / 专辑 / 歌手三个标签页就全空。
+ *
+ * 所以这三个类型都加一条酷狗兜底：网易云官方 → 酷狗，
+ * 第一个有结果的来源说了算。歌单 id 带 `kg:` 前缀，取链与歌词按前缀分发。
+ */
+const KG_SHEET_SEARCH_API = 'https://mobileservice.kugou.com/api/v3/search/special';
+const KG_SHEET_SONG_API = 'https://mobileservice.kugou.com/api/v5/special/song';
+const KG_ALBUM_SEARCH_API = 'https://mobileservice.kugou.com/api/v3/search/album';
+const KG_ALBUM_SONG_API = 'https://mobileservice.kugou.com/api/v3/album/song';
+const KG_SINGER_SEARCH_API = 'https://mobileservice.kugou.com/api/v3/search/singer';
+const KG_SINGER_INFO_API = 'https://mobileservice.kugou.com/api/v3/singer/info';
+const KG_SINGER_SONG_API = 'https://mobileservice.kugou.com/api/v3/singer/song';
+const KG_PLAY_API = 'https://m.kugou.com/app/i/getSongInfo.php';
+const KG_ID_PREFIX = 'kg:';
+/** 被酷狗限流（errcode=1002）后，等多久再重试 */
+const KG_RETRY_DELAY = 1500;
+
+/**
+ * 由体积与码率算出音源的真实时长（秒）。
+ *
+ * 各平台的取链接口都会给出这两个数字，算出来的时长就是音频的实际长度 ——
+ * 而条目上写的时长常常是整首歌的长度（4:35），实际给的只有 30 秒试听。
+ *
+ * @param size 字节
+ * @param kbps 码率（**千比特/秒**）
+ *
+ * 注意码率单位两个平台不一样：网易云的 `br` 是比特/秒（128000），
+ * 酷狗的 `bitRate` 是千比特/秒（128）—— 传错单位会差出一千倍。
+ */
+function estimateDurationFromSize(size, kbps) {
+    if (!Number.isFinite(size) || !Number.isFinite(kbps) || size <= 0 || kbps <= 0) {
+        return 0;
+    }
+    return Math.round((size * 8) / (kbps * 1000));
+}
+
 const GLOBAL_CHART_KEYWORDS = [
     'Billboard',
     'Oricon',
@@ -69,6 +156,23 @@ const GLOBAL_CHART_KEYWORDS = [
 const FALLBACK_TIMEOUT = 6000;
 /** LRCLIB 常年不稳定，给它更短的超时，别拖累整体取词速度 */
 const LRCLIB_TIMEOUT = 3000;
+
+/** QQ 音乐取流接口（落月 API），按 songmid 换直链 */
+const QQ_LINK_API = 'https://api.vkeys.cn/music/tencent/song/link';
+/** QQ 音乐的老检索接口（境内好用，境外恒空） */
+const QQ_SEARCH_API = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp';
+/** QQ 音乐的联想检索接口（境外可用，直接给 songmid） */
+const QQ_SMARTBOX_API = 'https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg';
+/**
+ * QQ 取流的音质档位：2=48k 3=96k 4=191k 6=128k 7=189k(ogg) 8=320k 9=338k(ogg) 10=flac
+ * 有些歌只发了高音质、没有 128k 档，所以 standard 里补上 8/7 兜住
+ */
+const QQ_QUALITY_CHAIN = {
+    low: [3, 2, 4],
+    standard: [6, 3, 8, 7],
+    high: [8, 7, 6],
+    super: [10, 11, 9, 8],
+};
 
 // 归一化歌名 / 歌手：去掉大小写、空白与标点
 function fallbackKey(text) {
@@ -135,30 +239,105 @@ async function fallbackGet(url, params, headers, timeout) {
 }
 
 /** 在 QQ 音乐里按歌名找原唱并取回歌词 */
-async function fetchQQLyricByName(title, artist) {
+/**
+ * 在 QQ 音乐里按「歌名 + 歌手」检索候选，按匹配度从高到低排。
+ * 歌词兜底与音源兜底共用这一份检索结果。
+ *
+ * ## 两个接口的分工
+ *
+ * - `client_search_cp`：老接口，分页多、结果全，**境内首选**；
+ *   但它在境外（Render 新加坡节点）恒返回空列表。
+ * - `smartbox_new.fcg`：联想接口，结果少（一般 1~3 条）但**境外可用**，
+ *   而且直接给 `mid`（songmid），正是取流接口要的东西。
+ *   「完整版搜索」插件的 QQ 专辑检索用的就是它，线上实测境外能出结果。
+ *
+ * 所以老接口拿不到东西时，一律退到 smartbox 兜底。
+ */
+async function searchQQSongsByName(title, artist) {
     const query = [title, artist].filter(Boolean).join(' ').trim();
     if (!query) {
         return [];
     }
-    const data = await fallbackGet(
-        'https://c.y.qq.com/soso/fcgi-bin/client_search_cp',
+    const candidates = [];
+
+    const legacy = await fallbackGet(
+        QQ_SEARCH_API,
         { p: 1, n: 10, w: query, format: 'json' },
         { referer: 'https://y.qq.com/' },
-    );
-    const list = (data && data.data && data.data.song && data.data.song.list) || [];
-    const ranked = list
-        .map((song) => {
-            const singer = (song.singer || [])
-                .map((item) => item && item.name)
-                .filter(Boolean)
-                .join(' / ');
-            return {
-                songmid: song.songmid,
-                score: songMatchScore(song.songname || '', singer, title, artist),
-            };
-        })
+    ).catch(() => null);
+    for (const song of legacy?.data?.song?.list || []) {
+        const singer = (song.singer || [])
+            .map((item) => item && item.name)
+            .filter(Boolean)
+            .join(' / ');
+        candidates.push({
+            songmid: song.soundmid || song.songmid,
+            songname: song.songname || '',
+            singer,
+        });
+    }
+
+    if (!candidates.length) {
+        // 联想接口用「歌名 + 歌手」命中不了时，再只用歌名试一次
+        for (const key of [...new Set([query, String(title || '').trim()].filter(Boolean))]) {
+            const smart = await fallbackGet(
+                QQ_SMARTBOX_API,
+                { key, format: 'json', inCharset: 'utf8', outCharset: 'utf-8' },
+                { referer: 'https://y.qq.com/' },
+            ).catch(() => null);
+            for (const item of smart?.data?.song?.itemlist || []) {
+                candidates.push({
+                    songmid: item.mid,
+                    songname: item.name || '',
+                    singer: item.singer || '',
+                });
+            }
+            if (candidates.length) {
+                break;
+            }
+        }
+    }
+
+    return candidates
         .filter((item) => item.songmid)
+        .map((item) => ({
+            songmid: item.songmid,
+            score: songMatchScore(item.songname, item.singer, title, artist),
+        }))
         .sort((a, b) => b.score - a.score);
+}
+
+/**
+ * 按歌名去 QQ 音乐取直链。
+ *
+ * 酷狗的付费曲 / 失效 hash 在 playInfo 上只会拿到 status=0，
+ * 这时按同名歌去 QQ 音乐找一份能播的，匹配度要求与歌词兜底一致。
+ */
+async function fetchQQSourceByName(title, artist, quality) {
+    const ranked = await searchQQSongsByName(title, artist);
+    const chain = QQ_QUALITY_CHAIN[quality] || QQ_QUALITY_CHAIN.standard;
+    for (const item of ranked.slice(0, 2)) {
+        // 歌名与歌手都对不上的候选直接跳过
+        if (item.score < 4) {
+            break;
+        }
+        for (const level of chain) {
+            const data = await fallbackGet(
+                QQ_LINK_API,
+                { mid: item.songmid, quality: level },
+                { referer: 'https://y.qq.com/' },
+            ).catch(() => null);
+            const url = data && Number(data.code) === 0 ? data.data?.url : '';
+            if (url) {
+                return { url: toHttps(url), level };
+            }
+        }
+    }
+    return null;
+}
+
+async function fetchQQLyricByName(title, artist) {
+    const ranked = await searchQQSongsByName(title, artist);
     const results = [];
     for (const item of ranked.slice(0, 2)) {
         // 歌名与歌手都对不上的候选直接跳过
@@ -310,6 +489,20 @@ function toHttps(url) {
 function getUserVariables() {
     try {
         return env.getUserVariables() || {};
+    } catch (e) {
+        return {};
+    }
+}
+
+/**
+ * 宿主给的 env 对象。
+ *
+ * 插件里的 `process.env` 指的就是它（宿主把 `env` 同时传给了 process.env），
+ * 里面没有真正的环境变量，只有 os / appVersion / lang / webServerPort 这些。
+ */
+function getEnv() {
+    try {
+        return env || {};
     } catch (e) {
         return {};
     }
@@ -521,12 +714,16 @@ function toArtistItem(artist) {
     if (!artist || !artist.id) {
         return null;
     }
+    const avatar = toHttps(artist.picUrl || artist.img1v1Url || '');
     return {
         id: String(artist.id),
         platform: PLATFORM,
+        // 歌手卡片读的是 name / avatar，老字段 title / artwork 也一并给上
+        name: artist.name || '',
+        avatar,
         title: artist.name || '',
         artist: (artist.alias || []).join(' / ') || artist.name || '',
-        artwork: toHttps(artist.picUrl || artist.img1v1Url || ''),
+        artwork: avatar,
         worksNum: artist.musicSize ?? 0,
     };
 }
@@ -542,6 +739,49 @@ function pickPlaylist(detail) {
 async function fetchPlaylistDetail(id) {
     const detail = await request('/api/playlist/detail', { id: String(id) });
     return pickPlaylist(detail);
+}
+
+// 合并分类：接口不支持多分类查询，只能分别取各官方分类再交错合并
+async function fetchCompositeSheets(cats, page) {
+    const current = Math.max(1, Number(page) || 1);
+    const perCatLimit = Math.ceil(SHEET_PAGE_SIZE / cats.length);
+    const offset = (current - 1) * perCatLimit;
+    const results = await Promise.all(
+        cats.map((cat) =>
+            request('/api/playlist/list', {
+                order: 'hot',
+                limit: perCatLimit,
+                offset,
+                cat,
+            }),
+        ),
+    );
+    const lists = results.map((result) => result?.playlists || []);
+    const merged = [];
+    const seen = new Set();
+    const longest = Math.max(...lists.map((list) => list.length));
+    for (let i = 0; i < longest; i++) {
+        for (const list of lists) {
+            const playlist = list[i];
+            if (!playlist?.id) {
+                continue;
+            }
+            const id = String(playlist.id);
+            if (seen.has(id)) {
+                continue;
+            }
+            seen.add(id);
+            merged.push(playlist);
+        }
+    }
+    const isEnd = results.every((result, index) => {
+        const total = Number(result?.total) || 0;
+        return lists[index].length === 0 || offset + lists[index].length >= total;
+    });
+    return {
+        data: merged.map(toSheetItem).filter(Boolean),
+        isEnd,
+    };
 }
 
 function paginate(list, page, pageSize) {
@@ -591,11 +831,376 @@ function extractResourceId(input) {
     return { type: 'playlist', id: idMatch[1] };
 }
 
+/* ---------------------------- 酷狗兜底通道 ---------------------------- */
+
+/** 带超时的 JSON 请求 */
+async function getJson(url, params, headers, timeout) {
+    const response = await axios.get(url, {
+        params: params || {},
+        headers: { 'user-agent': USER_AGENT, ...(headers || {}) },
+        timeout: timeout || 12000,
+    });
+    return response?.data;
+}
+
+/**
+ * 条目来自哪个平台。
+ *
+ * 纯数字是网易云，`kg:` 前缀是酷狗兜底通道。
+ */
+function parseMediaId(id) {
+    const text = String(id ?? '').trim();
+    if (text.startsWith(KG_ID_PREFIX)) {
+        return { source: 'kg', nativeId: text.slice(KG_ID_PREFIX.length) };
+    }
+    return { source: 'ne', nativeId: text };
+}
+
+/** 酷狗的图片地址里带 {size} 占位 */
+function toKgImage(url, size = 400) {
+    if (!url) {
+        return '';
+    }
+    return String(url).replace(/\{size\}/g, String(size)).replace(/^http:\/\//, 'https://');
+}
+
+/** 酷狗的歌单条目 */
+function toKgSheetItem(item) {
+    if (!item || !item.specialid) {
+        return null;
+    }
+    return {
+        id: KG_ID_PREFIX + String(item.specialid),
+        platform: PLATFORM,
+        // specialname 才是歌单名，nickname 是创建者昵称
+        title: item.specialname || item.nickname || '',
+        // 酷狗的歌单不一定有创建者，没有就标出来源平台，别让人以为是网易云的
+        artist: item.nickname || '酷狗音乐',
+        description: String(item.intro || '').trim(),
+        artwork: toKgImage(item.imgurl),
+        worksNum: Number(item.songcount) || 0,
+        playCount: Number(item.playcount) || Number(item.collectcount) || 0,
+        createAt: item.publishtime
+            ? Date.parse(String(item.publishtime).replace(/-/g, '/'))
+            : undefined,
+    };
+}
+
+/** 酷狗的专辑条目 */
+function toKgAlbumItem(item) {
+    if (!item || !item.albumid) {
+        return null;
+    }
+    return {
+        id: KG_ID_PREFIX + String(item.albumid),
+        platform: PLATFORM,
+        title: item.albumname || '',
+        artist: item.singername || '酷狗音乐',
+        album: item.albumname || '',
+        description: String(item.intro || '').trim(),
+        artwork: toKgImage(item.imgurl),
+        worksNum: Number(item.songcount) || 0,
+        createAt: item.publishtime
+            ? Date.parse(String(item.publishtime).replace(/-/g, '/'))
+            : undefined,
+    };
+}
+
+/** 酷狗详情接口里的歌曲只有 `filename`（"歌手 - 歌名"） */
+function toKgMusicItem(song) {
+    if (!song || !song.hash) {
+        return null;
+    }
+    const filename = String(song.filename || '');
+    const parts = filename.split(' - ');
+    const artist = parts.length > 1 ? parts[0].trim() : '';
+    const title = parts.length > 1
+        ? parts.slice(1).join(' - ').trim()
+        : filename.trim();
+    return {
+        id: KG_ID_PREFIX + String(song.hash),
+        platform: PLATFORM,
+        title: title || song.songname || '未知歌曲',
+        artist: artist || song.singername || '未知歌手',
+        album: song.album_name || song.albumname || '',
+        artwork: toKgImage(song.imgurl || song.album_img),
+        duration: Math.round(Number(song.duration) || 0),
+    };
+}
+
+/** 酷狗的歌手条目 */
+function toKgArtistItem(item) {
+    if (!item || !item.singerid) {
+        return null;
+    }
+    return {
+        id: KG_ID_PREFIX + String(item.singerid),
+        platform: PLATFORM,
+        name: item.singername || '',
+        avatar: toKgImage(item.imgurl),
+        title: item.singername || '',
+        artist: item.singername || '',
+        artwork: toKgImage(item.imgurl),
+        worksNum: Number(item.songcount) || 0,
+        description: String(item.profile || item.intro || '').trim(),
+    };
+}
+
+/** 歌手检索只给名字与 id，头像与简介要从详情接口补 */
+async function enrichKgArtists(list) {
+    const enriched = [];
+    // 分批并发，别一次性打十几个请求把酷狗接口打限流
+    const batchSize = 5;
+    for (let i = 0; i < list.length; i += batchSize) {
+        const batch = list.slice(i, i + batchSize);
+        const items = await Promise.all(
+            batch.map(async (item) => {
+                const data = await getJson(
+                    KG_SINGER_INFO_API,
+                    { singerid: String(item.singerid) },
+                    { referer: 'https://www.kugou.com/' },
+                ).catch(() => null);
+                const info = data?.data;
+                if (!info) {
+                    return item;
+                }
+                return {
+                    ...item,
+                    imgurl: info.imgurl || item.imgurl,
+                    songcount: info.songcount || item.songcount,
+                    profile: info.profile || item.profile,
+                };
+            }),
+        );
+        enriched.push(...items);
+    }
+    return enriched.map(toKgArtistItem).filter(Boolean);
+}
+
+/**
+ * 酷狗兜底检索：专辑 / 歌手 / 歌单。
+ *
+ * 只在网易云官方一个结果都没有时才跑（境内 IP 基本不会走到这里）。
+ */
+async function searchKugouMedia(query, type, page) {
+    const current = Math.max(1, Number(page) || 1);
+    const params = { keyword: query, page: current, pagesize: SEARCH_PAGE_SIZE };
+    if (type === 'album') {
+        const data = await getJson(KG_ALBUM_SEARCH_API, params, {
+            referer: 'https://www.kugou.com/',
+        }).catch(() => null);
+        return {
+            data: (data?.data?.info || []).map(toKgAlbumItem).filter(Boolean),
+            total: Number(data?.data?.total) || 0,
+        };
+    }
+    if (type === 'artist') {
+        const data = await getJson(KG_SINGER_SEARCH_API, params, {
+            referer: 'https://www.kugou.com/',
+        }).catch(() => null);
+        const raw = (Array.isArray(data?.data) ? data.data : []).filter((item) => item?.singerid);
+        return {
+            data: await enrichKgArtists(raw),
+            total: raw.length,
+        };
+    }
+    const data = await getJson(KG_SHEET_SEARCH_API, params, {
+        referer: 'https://www.kugou.com/',
+    }).catch(() => null);
+    return {
+        data: (data?.data?.info || []).map(toKgSheetItem).filter(Boolean),
+        total: Number(data?.data?.total) || 0,
+    };
+}
+
+/** 酷狗歌单 / 专辑的曲目 */
+async function fetchKugouTracks(url, params) {
+    const data = await getJson(url, params, { referer: 'https://www.kugou.com/' }).catch(
+        () => null,
+    );
+    return (data?.data?.info || []).map(toKgMusicItem).filter(Boolean);
+}
+
+/**
+ * 酷狗取流：hash 换直链。
+ *
+ * ## 这里踩过的坑（重要，别改回去）
+ *
+ * 最早写成「几种请求姿势挨个试」，一次取链要连打 4~5 个请求。
+ * 酷狗对同一出口 IP 的请求频率很敏感，连打之后会返回
+ * `errcode=1002（您操作太频繁了，请稍后再试）`，
+ * 结果**反而把本来能取到的直链也弄没了**。
+ *
+ * 事后在境内、境外各测了一轮同一个 hash，结论是：
+ *
+ * | hash | 境内直连 | 境外直连 |
+ * | --- | --- | --- |
+ * | 免费曲 `5bab14e...` | `status=1` + sharefs 直链 | `status=1` + sharefs 直链 |
+ * | 付费曲 `A6049AB...`（周杰伦《反方向的钟》） | `status=0, error=需要付费` | `status=0, error=需要付费` |
+ *
+ * 也就是说**境外并没有被特殊对待**，「需要付费」是正常答案而不是错误，
+ * 之前的 1002 是自己打出来的。
+ *
+ * 所以正确做法是：问一次，看清楚答案再决定下一步。
+ *
+ * - `status=1` → 有直链，直接用；
+ * - `status=0` → 这首在酷狗是付费曲，**立刻**转 QQ 音乐同名取流；
+ *   换个姿势再问一遍，答案只会是一样的，还白白多打一次请求；
+ * - `errcode=1002` → 临时风控，等一会儿重试一次；
+ * - 网络异常 → 换一种请求姿势试一次。
+ */
+async function fetchKugouSource(hash) {
+    if (!hash) {
+        return null;
+    }
+    const url = `${KG_PLAY_API}?cmd=playInfo&hash=${encodeURIComponent(String(hash))}`;
+    const referer = 'https://www.kugou.com/';
+
+    const shapes = [
+        {
+            name: 'axios',
+            run: () =>
+                axios.get(KG_PLAY_API, {
+                    params: { cmd: 'playInfo', hash: String(hash) },
+                    headers: { 'user-agent': USER_AGENT, referer },
+                    timeout: 10000,
+                }),
+        },
+        {
+            name: '原生 fetch',
+            run: async () => {
+                if (typeof fetch !== 'function') {
+                    throw new Error('no global fetch');
+                }
+                const res = await fetch(url, {
+                    headers: { 'user-agent': USER_AGENT, referer },
+                });
+                return { data: await res.json() };
+            },
+        },
+    ];
+
+    /** 从 playInfo 的响应里挑出直链 */
+    const pickUrl = (data) =>
+        data?.url || (Array.isArray(data?.backup_url) ? data.backup_url[0] : '') || '';
+
+    /**
+     * playInfo 还会给出体积与码率，能算出音源的真实时长。
+     * 回传上去，应用层立刻就能判断「这条其实只有 30 秒试听」。
+     * 酷狗的 bitRate 是千比特/秒，直接就能用。
+     */
+    const pickDuration = (data) =>
+        estimateDurationFromSize(
+            Number(data?.fileSize || 0),
+            Number(data?.bitRate || 0),
+        );
+
+    let rateLimited = false;
+    for (const shape of shapes) {
+        let data = null;
+        try {
+            const res = await shape.run();
+            data = res?.data ?? res;
+        } catch (e) {
+            // 这一姿势没打通（超时 / 连接失败），换下一种
+            continue;
+        }
+        if (!data) {
+            continue;
+        }
+        if (Number(data.errcode) === 1002) {
+            // 临时风控：整台机器的出口 IP 都被限了，换姿势也没用
+            rateLimited = true;
+            break;
+        }
+        if (Number(data.status) !== 1) {
+            // 付费曲 / hash 失效：答案已经明确，不用再问
+            return null;
+        }
+        const playUrl = pickUrl(data);
+        if (playUrl) {
+            const realDuration = pickDuration(data);
+            return {
+                url: playUrl,
+                ...(realDuration > 0 ? {duration: realDuration} : {}),
+            };
+        }
+        return null;
+    }
+
+    // 被限流了：等一会儿再试一次，别把窗口越撞越紧
+    if (rateLimited) {
+        await new Promise((resolve) => setTimeout(resolve, KG_RETRY_DELAY));
+        try {
+            const res = await shapes[0].run();
+            const data = res?.data ?? res;
+            if (data && Number(data.status) === 1) {
+                const playUrl = pickUrl(data);
+                if (playUrl) {
+                    const realDuration = pickDuration(data);
+                    return {
+                        url: playUrl,
+                        ...(realDuration > 0 ? {duration: realDuration} : {}),
+                    };
+                }
+            }
+        } catch (e) {
+            // 继续往下走
+        }
+    }
+
+    // 直连实在拿不到时（网页版服务端在海外），改走服务端自带的转发口
+    const viaProxy = await fetchViaServerProxy(url, referer);
+    if (viaProxy && Number(viaProxy.status) === 1) {
+        const playUrl = pickUrl(viaProxy);
+        if (playUrl) {
+            const realDuration = pickDuration(viaProxy);
+            return {
+                url: playUrl,
+                ...(realDuration > 0 ? {duration: realDuration} : {}),
+            };
+        }
+    }
+    return null;
+}
+
+/**
+ * 走网页服务端自己的转发口（`/api/proxy`）。
+ *
+ * 桌面版没有这个端口（宿主给的 `env.webServerPort` 是空串），直接跳过；
+ * 网页版服务端在海外，直连酷狗这类接口会被风控挡成 1002，
+ * 但它自己的转发口能拿到结果。
+ *
+ * 注意端口要从 `env` 拿：插件里的 `process.env` 是宿主给的 `env` 对象，
+ * 里面没有环境变量。
+ */
+async function fetchViaServerProxy(url, referer) {
+    const port = String(getEnv().webServerPort || '').trim();
+    if (!port) {
+        return null;
+    }
+    try {
+        const headers = JSON.stringify({ 'user-agent': USER_AGENT, referer });
+        const res = await fetch(
+            `http://127.0.0.1:${port}/api/proxy?url=${encodeURIComponent(url)}` +
+                `&method=GET&headers=${encodeURIComponent(headers)}`,
+        );
+        if (!res.ok) {
+            return null;
+        }
+        return await res.json();
+    } catch (e) {
+        return null;
+    }
+}
+
 module.exports = {
     platform: PLATFORM,
     // platform 是数据键，改名会让历史条目对不上；界面显示用这个名字
     displayName: '网易音乐',
-    version: '1.2.0',
+    description:
+        '网易云音乐：排行榜、热门歌单分类浏览、专辑 / 歌手 / 歌单检索、在线播放与歌词；网易云检索被风控挡住时，专辑 / 歌手 / 歌单会自动退回酷狗，酷狗拿不到音源的曲目再按同名去 QQ 音乐取流',
+    version: '1.7.0',
     author: 'MusicFree',
     module: '榜单',
     defaultSearchType: 'music',
@@ -625,6 +1230,43 @@ module.exports = {
             hint: 'low / standard / high / super，默认为 super',
         },
     ],
+
+    /** 热门歌单页的分类标签 */
+    async getRecommendSheetTags() {
+        return {
+            pinned: PINNED_TAGS.map((title) => ({ id: title, title })),
+            data: TAG_GROUPS.map((group) => ({
+                title: group.title,
+                data: group.data.map((title) => ({ id: title, title })),
+            })),
+        };
+    },
+
+    /** 按分类取热门歌单 */
+    async getRecommendSheetsByTag(tag, page) {
+        const current = Math.max(1, Number(page) || 1);
+        const cat = String(tag?.id || '').trim();
+        const composite = COMPOSITE_TAGS[cat];
+        if (composite) {
+            return fetchCompositeSheets(composite, current);
+        }
+        const offset = (current - 1) * SHEET_PAGE_SIZE;
+        const params = {
+            order: 'hot',
+            limit: SHEET_PAGE_SIZE,
+            offset,
+        };
+        if (cat) {
+            params.cat = cat;
+        }
+        const data = await request('/api/playlist/list', params);
+        const playlists = data?.playlists || [];
+        const total = Number(data?.total) || 0;
+        return {
+            data: playlists.map(toSheetItem).filter(Boolean),
+            isEnd: playlists.length === 0 || offset + playlists.length >= total,
+        };
+    },
 
     async getTopLists() {
         const data = await request('/api/toplist');
@@ -688,7 +1330,27 @@ module.exports = {
         if (!id) {
             return { sheetItem: sheetItem || {}, musicList: [], isEnd: true };
         }
-        const playlist = await fetchPlaylistDetail(id);
+        const current = Math.max(1, Number(page) || 1);
+        const parsed = parseMediaId(id);
+
+        // 酷狗兜底通道的歌单
+        if (parsed.source === 'kg') {
+            const musicList = await fetchKugouTracks(KG_SHEET_SONG_API, {
+                specialid: parsed.nativeId,
+                page: current,
+                pagesize: DETAIL_PAGE_SIZE,
+            });
+            return {
+                sheetItem: {
+                    ...sheetItem,
+                    worksNum: musicList.length,
+                },
+                musicList,
+                isEnd: musicList.length < DETAIL_PAGE_SIZE,
+            };
+        }
+
+        const playlist = await fetchPlaylistDetail(parsed.nativeId);
         const musicList = toMusicList(playlist.tracks);
         const { musicList: currentList, isEnd } = paginate(
             musicList,
@@ -711,7 +1373,27 @@ module.exports = {
         if (!id) {
             return { albumItem: albumItem || {}, musicList: [], isEnd: true };
         }
-        const data = await request('/api/album/' + encodeURIComponent(String(id)));
+        const current = Math.max(1, Number(page) || 1);
+        const parsed = parseMediaId(id);
+
+        // 酷狗兜底通道的专辑
+        if (parsed.source === 'kg') {
+            const musicList = await fetchKugouTracks(KG_ALBUM_SONG_API, {
+                albumid: parsed.nativeId,
+                page: current,
+                pagesize: DETAIL_PAGE_SIZE,
+            });
+            return {
+                albumItem: {
+                    ...albumItem,
+                    worksNum: musicList.length,
+                },
+                musicList,
+                isEnd: musicList.length < DETAIL_PAGE_SIZE,
+            };
+        }
+
+        const data = await request('/api/album/' + encodeURIComponent(parsed.nativeId));
         const album = data?.album || {};
         const musicList = toMusicList(album.songs);
         const { musicList: currentList, isEnd } = paginate(
@@ -724,6 +1406,72 @@ module.exports = {
             musicList: currentList,
             isEnd,
         };
+    },
+
+    /**
+     * 歌手页的作品：type 为 music 时是歌曲，为 album 时是专辑。
+     *
+     * 歌手页只认这个方法，没有它点进歌手就是空页。
+     */
+    async getArtistWorks(artistItem, page, type) {
+        const id = artistItem?.id;
+        if (!id) {
+            return { data: [], isEnd: true };
+        }
+        const current = Math.max(1, Number(page) || 1);
+        const parsed = parseMediaId(id);
+
+        // 酷狗兜底通道的歌手
+        if (parsed.source === 'kg') {
+            if (type === 'album') {
+                // 酷狗没有歌手专辑列表接口
+                return { data: [], isEnd: true };
+            }
+            const data = await getJson(
+                KG_SINGER_SONG_API,
+                {
+                    singerid: parsed.nativeId,
+                    page: current,
+                    pagesize: DETAIL_PAGE_SIZE,
+                },
+                { referer: 'https://www.kugou.com/' },
+            ).catch(() => null);
+            const list = data?.data?.info || [];
+            const total = Number(data?.data?.total) || 0;
+            const musicList = list.map(toKgMusicItem).filter(Boolean);
+            return {
+                data: musicList,
+                isEnd:
+                    current * DETAIL_PAGE_SIZE >= total ||
+                    musicList.length < DETAIL_PAGE_SIZE,
+            };
+        }
+
+        // 网易云
+        if (type === 'album') {
+            // 歌手的专辑走另一个接口，/api/artist/<id> 只给热门歌曲
+            const detail = await request(
+                '/api/artist/albums/' + encodeURIComponent(parsed.nativeId),
+                {
+                    limit: DETAIL_PAGE_SIZE,
+                    offset: (current - 1) * DETAIL_PAGE_SIZE,
+                },
+            );
+            const albums = (detail?.hotAlbums || [])
+                .map(toAlbumItem)
+                .filter(Boolean);
+            return {
+                data: albums,
+                isEnd: detail?.more === false || albums.length < DETAIL_PAGE_SIZE,
+            };
+        }
+        const detail = await request(
+            '/api/artist/' + encodeURIComponent(parsed.nativeId),
+        );
+        // hotSongs 与 artist 平级，不在 artist 里面
+        const songs = (detail?.hotSongs || []).map(toMusicItem).filter(Boolean);
+        const sliced = paginate(songs, current, DETAIL_PAGE_SIZE);
+        return { data: sliced.musicList, isEnd: sliced.isEnd };
     },
 
     async importMusicItem(urlLike) {
@@ -767,6 +1515,41 @@ module.exports = {
         if (!id) {
             throw new Error('缺少歌曲 ID');
         }
+        const parsed = parseMediaId(id);
+
+        // 酷狗兜底通道的曲目：hash 换直链
+        if (parsed.source === 'kg') {
+            const source = await fetchKugouSource(parsed.nativeId);
+            if (source) {
+                return {
+                    url: toHttps(source.url),
+                    headers: {
+                        'user-agent': USER_AGENT,
+                        referer: 'https://www.kugou.com/',
+                    },
+                    // 音源的真实时长（秒）。回传上去，应用层立刻就能判断
+                    // 「这条其实只有 30 秒试听」，不用等浏览器播出来才量。
+                    ...(source.duration > 0 ? {duration: source.duration} : {}),
+                };
+            }
+            // 酷狗那边是付费曲或 hash 失效，按同名歌去 QQ 音乐找一份能播的
+            const qq = await fetchQQSourceByName(
+                String(musicItem?.title || '').trim(),
+                String(musicItem?.artist || '').trim(),
+                quality,
+            ).catch(() => null);
+            if (qq) {
+                return {
+                    url: qq.url,
+                    headers: {
+                        'user-agent': USER_AGENT,
+                        referer: 'https://y.qq.com/',
+                    },
+                };
+            }
+            throw new Error('该歌曲暂无音源，可能需要登录或该歌曲为 VIP');
+        }
+
         const maxQuality = String(getUserVariables().maxQuality || '').trim();
         let target = QUALITY_BITRATE[quality] ? quality : 'standard';
         if (maxQuality && QUALITY_BITRATE[maxQuality]) {
@@ -777,19 +1560,28 @@ module.exports = {
             }
         }
         const data = await request('/api/song/enhance/player/url', {
-            ids: '[' + id + ']',
+            ids: '[' + parsed.nativeId + ']',
             br: QUALITY_BITRATE[target],
         });
         const source = (data?.data || [])[0];
         if (!source?.url) {
             throw new Error('该歌曲暂无音源，可能需要登录或该歌曲为 VIP');
         }
+        // 网易云的这个接口会给出体积与码率，能算出音源的真实时长。
+        // 回传上去，应用层立刻就能判断「这条其实只有 30 秒试听」，
+        // 不用等浏览器把音频播出来量（那要等到第 7 秒左右）。
+        const realDuration = estimateDurationFromSize(
+            Number(source.size || 0),
+            // 网易云的 br 是比特/秒，换成千比特/秒
+            Number(source.br || 0) / 1000,
+        );
         return {
             url: toHttps(source.url),
             headers: {
                 'user-agent': USER_AGENT,
                 referer: 'https://music.163.com/',
             },
+            ...(realDuration > 0 ? {duration: realDuration} : {}),
         };
     },
 
@@ -798,8 +1590,24 @@ module.exports = {
         if (!id) {
             throw new Error('缺少歌曲 ID');
         }
+        const parsed = parseMediaId(id);
+
+        // 酷狗兜底通道的曲目：网易云没有这首歌，直接走 QQ 音乐与 LRCLIB
+        if (parsed.source === 'kg') {
+            // 只用条目自带的信息反查，别拿 kg: 开头的 id 去问网易云
+            const song = {
+                title: String(musicItem?.title || '').trim(),
+                artist: String(musicItem?.artist || '').trim(),
+            };
+            const fallback = await fetchFallbackLyric(song.title, song.artist);
+            if (fallback) {
+                return fallback;
+            }
+            return { rawLrc: NO_LYRIC_LRC, translation: '' };
+        }
+
         const data = await request('/api/song/lyric', {
-            id: String(id),
+            id: String(parsed.nativeId),
             lv: 1,
             kv: 1,
             tv: -1,
@@ -832,25 +1640,24 @@ module.exports = {
             SEARCH_PAGE_SIZE,
             offset,
         );
-        if (allFailed) {
-            throw new Error(`搜索接口暂时不可用：${errors.join('; ')}`);
-        }
 
         let raw = [];
         let total = 0;
 
-        if (searchType === 1) {
-            raw = result.songs || [];
-            total = result.songCount || 0;
-        } else if (searchType === 10) {
-            raw = result.albums || [];
-            total = result.albumCount || 0;
-        } else if (searchType === 100) {
-            raw = result.artists || [];
-            total = result.artistCount || 0;
-        } else {
-            raw = result.playlists || [];
-            total = result.playlistCount || 0;
+        if (!allFailed) {
+            if (searchType === 1) {
+                raw = result.songs || [];
+                total = result.songCount || 0;
+            } else if (searchType === 10) {
+                raw = result.albums || [];
+                total = result.albumCount || 0;
+            } else if (searchType === 100) {
+                raw = result.artists || [];
+                total = result.artistCount || 0;
+            } else {
+                raw = result.playlists || [];
+                total = result.playlistCount || 0;
+            }
         }
 
         let data2 = [];
@@ -862,6 +1669,25 @@ module.exports = {
             data2 = raw.map(toSheetItem).filter(Boolean);
         } else {
             data2 = raw.map(toMusicItem).filter(Boolean);
+        }
+
+        /**
+         * 网易云官方一个结果都没有时（境外 IP 被风控挡成 code=-462，
+         * 桌面端在国内基本不会走到这里），退到酷狗兜底。
+         *
+         * 歌曲类型不兜底：歌曲检索另有「完整版搜索」这个多源插件，
+         * 这里再兜一遍反而和它重复。
+         */
+        if (!data2.length && (type === 'album' || type === 'artist' || type === 'sheet')) {
+            const fallback = await searchKugouMedia(String(query ?? ''), type, current);
+            if (fallback.data.length) {
+                data2 = fallback.data;
+                total = fallback.total || fallback.data.length;
+            }
+        }
+
+        if (!data2.length && allFailed) {
+            throw new Error(`搜索接口暂时不可用：${errors.join('; ')}`);
         }
 
         return {

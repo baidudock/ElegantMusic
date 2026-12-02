@@ -34,8 +34,12 @@ const SONG_INFO_API = 'https://mobileservice.kugou.com/api/v3/song/info';
 const PLAY_INFO_API = 'https://m.kugou.com/app/i/getSongInfo.php';
 const SEARCH_API = 'https://songsearch.kugou.com/song_search_v2';
 const ALBUM_SEARCH_API = 'https://mobileservice.kugou.com/api/v3/search/album';
+const ALBUM_SONG_API = 'https://mobileservice.kugou.com/api/v3/album/song';
 const SINGER_SEARCH_API = 'https://mobileservice.kugou.com/api/v3/search/singer';
 const SINGER_INFO_API = 'https://mobileservice.kugou.com/api/v3/singer/info';
+const SINGER_SONG_API = 'https://mobileservice.kugou.com/api/v3/singer/song';
+const SPECIAL_SEARCH_API = 'https://mobileservice.kugou.com/api/v3/search/special';
+const SPECIAL_SONG_API = 'https://mobileservice.kugou.com/api/v5/special/song';
 const LYRIC_SEARCH_API = 'https://krcs.kugou.com/search';
 const LYRIC_DOWNLOAD_API = 'https://lyrics.kugou.com/download';
 const QQ_SEARCH_API = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp';
@@ -206,14 +210,66 @@ function toArtistItem(item, profile) {
     if (!item || !item.singerid) {
         return null;
     }
+    const avatar =
+        toImage(item.avatar || item.headurl) || (profile && profile.avatar) || '';
     return {
         id: String(item.singerid),
         platform: PLATFORM,
+        // 歌手卡片读的是 name / avatar，老字段 title / artwork 也一并给上
+        name: item.singername || '',
+        avatar,
         title: item.singername || '',
         artist: item.singername || '',
-        artwork: toImage(item.avatar || item.headurl) || (profile && profile.avatar) || '',
+        artwork: avatar,
         description: profile && profile.description,
         worksNum: (profile && profile.worksNum) || 0,
+    };
+}
+
+/** 歌单（special）条目 */
+function toSpecialSheetItem(item) {
+    if (!item || !item.specialid) {
+        return null;
+    }
+    return {
+        id: String(item.specialid),
+        platform: PLATFORM,
+        title: item.nickname || item.specialname || '',
+        artist: item.singername || '',
+        artwork: toImage(item.imgurl),
+        description: String(item.intro || '').trim(),
+        worksNum: Number(item.songcount) || 0,
+        playCount: Number(item.playcount) || Number(item.collectcount) || 0,
+        createAt: item.publishtime
+            ? Date.parse(String(item.publishtime).replace(/-/g, '/'))
+            : undefined,
+    };
+}
+
+/**
+ * 专辑 / 歌手 / 歌单详情里的歌曲结构。
+ *
+ * 与榜单接口的字段名不同：这里只有 `filename`（"歌手 - 歌名"），
+ * 没有 songname 与 authors，要自己拆。
+ */
+function toMusicItemFromDetail(item) {
+    if (!item || !item.hash) {
+        return null;
+    }
+    const filename = String(item.filename || '');
+    const parts = filename.split(' - ');
+    const artist = parts.length > 1 ? parts[0].trim() : '';
+    const title = parts.length > 1
+        ? parts.slice(1).join(' - ').trim()
+        : filename.trim();
+    return {
+        id: String(item.hash),
+        platform: PLATFORM,
+        title: title || item.songname || '未知歌曲',
+        artist: artist || item.singername || '未知歌手',
+        album: item.album_name || item.albumname || '',
+        artwork: toImage(item.imgurl || item.album_img),
+        duration: Math.round(Number(item.duration) || 0),
     };
 }
 
@@ -880,7 +936,7 @@ async function pickFullTracks(candidates, origin) {
 /* ---------------------------- 插件 ---------------------------- */
 
 module.exports = {
-    version: '1.4.0',
+    version: '1.5.0',
     module: '榜单',
     platform: PLATFORM,
     author: '',
@@ -888,7 +944,7 @@ module.exports = {
         '酷狗音乐榜单、搜索与完整版搜索，唱卡拉OK 时能找出伴奏与卡拉OK伴唱版本',
     website: 'https://www.kugou.com/',
     defaultSearchType: 'music',
-    supportedSearchType: ['music', 'album', 'artist', 'lyric'],
+    supportedSearchType: ['music', 'album', 'artist', 'sheet', 'lyric'],
     primaryKey: ['title', 'artist'],
 
     userVariables: [
@@ -940,6 +996,81 @@ module.exports = {
         const musicList = list.map(toMusicItem).filter(Boolean);
         return {
             topListItem,
+            musicList,
+            isEnd: current * RANK_PAGE_SIZE >= total || musicList.length === 0,
+        };
+    },
+
+    /** 专辑详情 */
+    async getAlbumInfo(albumItem, page) {
+        const albumid = albumItem?.id;
+        if (!albumid) {
+            throw new Error('缺少专辑 ID');
+        }
+        const current = Math.max(1, Number(page) || 1);
+        const data = await getJson(ALBUM_SONG_API, {
+            albumid: String(albumid),
+            page: current,
+            pagesize: RANK_PAGE_SIZE,
+        }).catch(() => null);
+        const list = data?.data?.info || [];
+        const total = Number(data?.data?.total) || list.length;
+        const musicList = list.map(toMusicItemFromDetail).filter(Boolean);
+        return {
+            albumItem: {
+                ...albumItem,
+                worksNum: total || musicList.length,
+            },
+            musicList,
+            isEnd: current * RANK_PAGE_SIZE >= total || musicList.length === 0,
+        };
+    },
+
+    /** 歌手页的作品：type 为 music 时取歌曲，为 album 时取专辑 */
+    async getArtistWorks(artistItem, page, type) {
+        const singerid = artistItem?.id;
+        if (!singerid) {
+            throw new Error('缺少歌手 ID');
+        }
+        const current = Math.max(1, Number(page) || 1);
+        if (type === 'album') {
+            // 酷狗没有歌手专辑列表接口
+            return { data: [], isEnd: true };
+        }
+        const data = await getJson(SINGER_SONG_API, {
+            singerid: String(singerid),
+            page: current,
+            pagesize: RANK_PAGE_SIZE,
+        }).catch(() => null);
+        const list = data?.data?.info || [];
+        const total = Number(data?.data?.total) || list.length;
+        const musicList = list.map(toMusicItemFromDetail).filter(Boolean);
+        return {
+            data: musicList,
+            isEnd: current * RANK_PAGE_SIZE >= total || musicList.length === 0,
+        };
+    },
+
+    /** 歌单详情 */
+    async getMusicSheetInfo(sheetItem, page) {
+        const specialid = sheetItem?.id;
+        if (!specialid) {
+            throw new Error('缺少歌单 ID');
+        }
+        const current = Math.max(1, Number(page) || 1);
+        const data = await getJson(SPECIAL_SONG_API, {
+            specialid: String(specialid),
+            page: current,
+            pagesize: RANK_PAGE_SIZE,
+        }).catch(() => null);
+        const list = data?.data?.info || [];
+        const total = Number(data?.data?.total) || list.length;
+        const musicList = list.map(toMusicItemFromDetail).filter(Boolean);
+        return {
+            sheetItem: {
+                ...sheetItem,
+                worksNum: total || musicList.length,
+            },
             musicList,
             isEnd: current * RANK_PAGE_SIZE >= total || musicList.length === 0,
         };
@@ -1287,6 +1418,7 @@ module.exports = {
                 items.slice(0, 12).map(async (item) => {
                     const profile = await fetchSingerProfile(item.id);
                     if (profile) {
+                        item.avatar = item.avatar || profile.avatar;
                         item.artwork = item.artwork || profile.avatar;
                         item.description = item.description || profile.description;
                         item.worksNum = item.worksNum || profile.worksNum;
@@ -1294,6 +1426,20 @@ module.exports = {
                 }),
             );
             return { data: items, isEnd: items.length === 0 || items.length < SEARCH_PAGE_SIZE };
+        }
+
+        if (type === 'sheet') {
+            const data = await getJson(
+                SPECIAL_SEARCH_API,
+                { keyword, pagesize: SEARCH_PAGE_SIZE, page: current },
+            ).catch(() => null);
+            const list = data?.data?.info || [];
+            const total = Number(data?.data?.total) || 0;
+            const items = list.map(toSpecialSheetItem).filter(Boolean);
+            return {
+                data: items,
+                isEnd: items.length === 0 || current * SEARCH_PAGE_SIZE >= total,
+            };
         }
 
         const data = await getJson(SEARCH_API, {
